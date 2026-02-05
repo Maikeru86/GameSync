@@ -1,0 +1,22 @@
+# Exclusion list for SteamLocalGameSync
+# Add folder names (one per line) to automatically skip them
+# Lines starting with # are comments
+
+# Non-game software
+gamesir connect
+mozilla maintenance service
+python314-32
+alldup
+k-lite codec pack
+gnuwin32
+dodi-repacks
+wincdemu
+pingplotter 5
+easyanticheat_eos
+steam
+musicbee
+nirsoft
+aomei partition assistant
+epic games
+ubisoft
+overwolf

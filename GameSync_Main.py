@@ -27,8 +27,9 @@ game_installation_paths = [
 ]
 steamdir_path = config.get('Paths', 'steamdir_path')
 desktop_path = config.get('Paths', 'desktop_path')
-grid_folder = os.path.join(steam_user_data_path, 'grid')  # Folder to store grid images
+grid_folder = os.path.join(steam_user_data_path, 'config', 'grid')  # Folder to store grid images
 cache_file = "cache.txt"  # Path to the config file in the current directory
+exclusions_file = "exclusions.txt"  # Path to the exclusions file
 
 # SteamGridDB API Key
 steamgriddb_api_key = config.get('SteamGridDB', 'api_key')
@@ -36,8 +37,124 @@ steamgriddb_api_key = config.get('SteamGridDB', 'api_key')
 # Ensure the grid folder exists
 Path(grid_folder).mkdir(parents=True, exist_ok=True)
 
-# Check for selective mode
+# Check for command line modes
 selective_mode = '-s' in sys.argv
+preview_mode = '-p' in sys.argv or '--preview' in sys.argv
+
+# Common non-game folders to auto-skip (lowercase)
+AUTO_SKIP_FOLDERS = {
+    'common files', 'dotnet', 'google', 'microsoft', 'msbuild',
+    'reference assemblies', 'nvidia corporation', 'amd', 'intel', 'realtek',
+    'installshield installation information', 'temp', 'modifiablewindowsapps',
+    'windows defender', 'windows mail', 'windows media player',
+    'windows multimedia platform', 'windows nt', 'windows photo viewer',
+    'windows portable devices', 'windows security', 'windows sidebar',
+    'windowspowershell', 'common redist', 'directx', 'vcredist',
+    'microsoft games', 'microsoft office', 'microsoft silverlight',
+    'microsoft sql server', 'microsoft visual studio', 'microsoft.net',
+    '.net', 'java', 'oracle', 'adobe', 'ccleaner', 'winrar', '7-zip',
+    'internet explorer', 'microsoft update health tools', 'uninstall information',
+}
+
+
+def load_exclusions():
+    """Load the exclusion list from file."""
+    exclusions = set()
+    if os.path.exists(exclusions_file):
+        with open(exclusions_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#'):
+                    exclusions.add(line.lower())
+    return exclusions
+
+
+def save_exclusion(folder_name):
+    """Add a folder name to the exclusions file."""
+    with open(exclusions_file, 'a', encoding='utf-8') as f:
+        f.write(f"{folder_name.lower()}\n")
+    logger.info(f"Added '{folder_name}' to exclusions list.")
+
+
+def is_auto_skip_folder(folder_name):
+    """Check if a folder should be auto-skipped based on common non-game patterns."""
+    folder_lower = folder_name.lower()
+
+    # Check against known non-game folders
+    if folder_lower in AUTO_SKIP_FOLDERS:
+        return True
+
+    # Check for patterns that start with certain prefixes
+    skip_prefixes = ('windows', 'microsoft', 'nvidia', 'intel', 'amd ', 'common ')
+    if any(folder_lower.startswith(prefix) for prefix in skip_prefixes):
+        return True
+
+    return False
+
+
+def folder_contains_exe(folder_path, max_depth=1):
+    """Check if a folder contains an .exe file directly or one level deep."""
+    try:
+        # Check root level
+        for item in os.listdir(folder_path):
+            if item.lower().endswith('.exe') and 'unins' not in item.lower():
+                return True
+
+        # Check one level deep if max_depth allows
+        if max_depth >= 1:
+            for item in os.listdir(folder_path):
+                subpath = os.path.join(folder_path, item)
+                if os.path.isdir(subpath):
+                    try:
+                        for subitem in os.listdir(subpath):
+                            if subitem.lower().endswith('.exe') and 'unins' not in subitem.lower():
+                                return True
+                    except (PermissionError, OSError):
+                        continue
+    except (PermissionError, OSError) as e:
+        logger.debug(f"Cannot access folder {folder_path}: {e}")
+        return False
+
+    return False
+
+
+def should_skip_folder(folder_name, folder_path, exclusions):
+    """Determine if a folder should be skipped based on various criteria."""
+    folder_lower = folder_name.lower()
+
+    # Check user exclusions list
+    if folder_lower in exclusions:
+        logger.info(f"Skipping '{folder_name}' - in exclusions list")
+        return True, "in exclusions list"
+
+    # Check auto-skip patterns
+    if is_auto_skip_folder(folder_name):
+        logger.info(f"Skipping '{folder_name}' - matches auto-skip pattern")
+        return True, "auto-skip pattern"
+
+    # Check if folder contains any executables
+    if not folder_contains_exe(folder_path):
+        logger.info(f"Skipping '{folder_name}' - no executable found")
+        return True, "no executable found"
+
+    return False, None
+
+
+def prompt_skip_game_cli(game_name):
+    """Prompt user in CLI mode whether to skip a game. Returns True if should skip."""
+    print(f"\nProcessing: {game_name}")
+    print("  Press Enter to add, or type 's'/'skip' to skip, 'e'/'exclude' to skip and add to exclusions:")
+    user_input = input("  > ").strip().lower()
+
+    if user_input in ('s', 'skip'):
+        logger.info(f"User chose to skip '{game_name}'")
+        return True, False  # skip=True, add_to_exclusions=False
+    elif user_input in ('e', 'exclude'):
+        logger.info(f"User chose to skip and exclude '{game_name}'")
+        save_exclusion(game_name)
+        return True, True  # skip=True, add_to_exclusions=True
+
+    return False, False  # skip=False, add_to_exclusions=False
 
 
 def read_current_games():
@@ -84,24 +201,53 @@ def fetch_steamgriddb_image(game_id, image_type):
     else:
         base_url = f'https://www.steamgriddb.com/api/v2/{image_type}s/game/{game_id}'
 
-    response = requests.get(base_url, headers=headers)
-    logger.info(
-        f"Fetching {image_type} for game ID: {game_id}, URL: {base_url}, "
-        f"Status Code: {response.status_code}"
-    )
-    if response.status_code == 200:
-        data = response.json()
-        if data.get('success') and data.get('data'):
-            return data['data'][0]['url']  # Return the URL of the first image found
+    try:
+        response = requests.get(base_url, headers=headers, timeout=10)
+        logger.info(
+            f"Fetching {image_type} for game ID: {game_id}, URL: {base_url}, "
+            f"Status Code: {response.status_code}"
+        )
+        if response.status_code == 200:
+            data = response.json()
+            if data.get('success') and data.get('data') and len(data['data']) > 0:
+                return data['data'][0]['url']  # Return the URL of the first image found
+    except Exception as e:
+        logger.error(f"Error fetching {image_type} for game ID {game_id}: {e}")
 
-    logger.error(f"Failed to fetch {image_type} for game ID: {game_id}")
+    logger.warning(f"No {image_type} found for game ID: {game_id}")
+    return None
+
+
+def search_steamgriddb_game(game_name):
+    """Search for a game on SteamGridDB. Returns game_id or None if not found."""
+    headers = {
+        'Authorization': f'Bearer {steamgriddb_api_key}'
+    }
+    search_url = f'https://www.steamgriddb.com/api/v2/search/autocomplete/{game_name}'
+
+    try:
+        response = requests.get(search_url, headers=headers, timeout=10)
+        logger.info(
+            f"Searching SteamGridDB for {game_name}, URL: {search_url}, "
+            f"Status Code: {response.status_code}"
+        )
+        if response.status_code == 200:
+            data = response.json()
+            if data.get('success') and data.get('data') and len(data['data']) > 0:
+                return data['data'][0]['id']  # Return the first match's ID
+            else:
+                logger.warning(f"SteamGridDB returned no results for '{game_name}'")
+                return None
+    except Exception as e:
+        logger.error(f"Error searching SteamGridDB for '{game_name}': {e}")
+
     return None
 
 
 def download_image(url, local_path):
     """Download an image from URL and save it locally."""
     try:
-        response = requests.get(url)
+        response = requests.get(url, timeout=15)
         if response.status_code == 200:
             with open(local_path, 'wb') as f:
                 f.write(response.content)
@@ -176,9 +322,49 @@ def get_desktop_shortcuts():
     return desktop_shortcuts
 
 
+def clean_game_name(name):
+    """Clean up a folder name to a proper game title."""
+    import re
+
+    # First, remove version patterns BEFORE replacing dots (e.g., v1.0.28750, V0.78.2.4)
+    name = re.sub(r'[._-]?[vV]?\d+\.\d+(\.\d+)+', '', name)  # Remove multi-part version numbers
+
+    # Replace dots and underscores with spaces
+    name = name.replace('.', ' ').replace('_', ' ')
+
+    # Remove remaining version patterns like V1 0 28750 (already split by spaces)
+    name = re.sub(r'\s+[vV]?\d+(\s+\d+)+\s*$', '', name)  # Trailing space-separated numbers
+
+    # Remove standalone numbers at the end (but keep years 1900-2099 and game sequel numbers)
+    name = re.sub(r'\s+(?!(?:19|20)\d{2}$)\d{5,}\s*$', '', name)  # Remove 5+ digit numbers at end
+
+    # Remove common suffixes
+    name = re.sub(r'\s*[-_]?\s*(repack|gog|plaza|codex|fitgirl|dodi|early access|beta|alpha)\s*$', '', name, flags=re.IGNORECASE)
+
+    # Clean up multiple spaces
+    name = re.sub(r'\s+', ' ', name).strip()
+
+    # Title case
+    name = name.title()
+
+    # Fix common acronyms that should stay uppercase
+    name = re.sub(r'\bEa\b', 'EA', name)
+    name = re.sub(r'\bJdm\b', 'JDM', name)
+    name = re.sub(r'\bRpg\b', 'RPG', name)
+    name = re.sub(r'\bMmo\b', 'MMO', name)
+    name = re.sub(r'\bFps\b', 'FPS', name)
+
+    # Fix Roman numerals
+    name = re.sub(r'\bIi\b', 'II', name)
+    name = re.sub(r'\bIii\b', 'III', name)
+    name = re.sub(r'\bIv\b', 'IV', name)
+
+    return name
+
+
 def capitalize_game_name(game_name):
     """Convert a game name to title case (capitalize each word)."""
-    return game_name.title()
+    return clean_game_name(game_name)
 
 
 def prioritize_exes(game_name, exe_files):
@@ -284,7 +470,11 @@ def find_largest_exe(game_dir, game_name, existing_in_steam):
 
 def update_shortcuts(current_games):
     """Update the Steam shortcuts with new games and fetch/update images."""
-    shortcuts_file = os.path.join(steam_user_data_path, 'shortcuts.vdf')
+    # Steam stores shortcuts in userdata/<id>/config/shortcuts.vdf
+    config_folder = os.path.join(steam_user_data_path, 'config')
+    Path(config_folder).mkdir(parents=True, exist_ok=True)
+    shortcuts_file = os.path.join(config_folder, 'shortcuts.vdf')
+    exclusions = load_exclusions()
 
     try:
         # Load existing shortcuts or create new if the file doesn't exist
@@ -304,6 +494,9 @@ def update_shortcuts(current_games):
             for shortcut in shortcuts['shortcuts'].values()
         }  # Track existing exe paths
 
+        # Collect games to process after filtering
+        games_to_add = []
+
         # Add or update games in shortcuts
         for game_name in current_games:
             game_path = None
@@ -318,6 +511,73 @@ def update_shortcuts(current_games):
             if not game_path:
                 logger.error(f"Could not find game path for {game_name}")
                 continue
+
+            # Check if should be auto-skipped
+            should_skip, skip_reason = should_skip_folder(game_name, game_path, exclusions)
+            if should_skip:
+                continue
+
+            # Check if the game already exists in Steam
+            if game_name.lower() in existing_games:
+                logger.info(f"Game {game_name} already exists in Steam. Skipping.")
+                continue
+
+            games_to_add.append((game_name, game_path))
+
+        # Preview mode - show what will be added
+        if preview_mode:
+            print("\n" + "="*60)
+            print("PREVIEW MODE - Games that will be processed:")
+            print("="*60)
+
+            if not games_to_add:
+                print("No new games to add.")
+            else:
+                for i, (game_name, game_path) in enumerate(games_to_add, 1):
+                    print(f"  {i}. {capitalize_game_name(game_name)}")
+                    print(f"     Path: {game_path}")
+
+                print("\n" + "-"*60)
+                print("Options:")
+                print("  - Enter numbers to exclude (comma-separated, e.g., '1,3,5')")
+                print("  - Type 'all' to proceed with all games")
+                print("  - Type 'none' or 'q' to cancel and exit")
+                print("-"*60)
+
+                user_input = input("Your choice: ").strip().lower()
+
+                if user_input in ('none', 'q', 'quit', 'exit'):
+                    print("Cancelled. No games were added.")
+                    return
+                elif user_input != 'all':
+                    try:
+                        exclude_indices = [int(x.strip()) - 1 for x in user_input.split(',') if x.strip()]
+                        # Filter out excluded games
+                        filtered_games = []
+                        for i, game_info in enumerate(games_to_add):
+                            if i in exclude_indices:
+                                game_name = game_info[0]
+                                print(f"  Excluding: {game_name}")
+                                # Ask if they want to add to permanent exclusions
+                                add_excl = input(f"  Add '{game_name}' to permanent exclusions? (y/n): ").strip().lower()
+                                if add_excl in ('y', 'yes'):
+                                    save_exclusion(game_name)
+                            else:
+                                filtered_games.append(game_info)
+                        games_to_add = filtered_games
+                    except ValueError:
+                        print("Invalid input. Proceeding with all games.")
+
+                print(f"\nProceeding to add {len(games_to_add)} game(s)...")
+                print("="*60 + "\n")
+
+        # Process each game
+        for game_name, game_path in games_to_add:
+            # In CLI mode (not preview), offer skip option if selective mode
+            if selective_mode and not preview_mode:
+                should_skip, _ = prompt_skip_game_cli(game_name)
+                if should_skip:
+                    continue
 
             # Check if the game already exists in Steam
             existing_in_steam = game_name.lower() in existing_games
@@ -341,21 +601,20 @@ def update_shortcuts(current_games):
 
             appid = generate_appid(game_name_capitalized, exe_path)
 
-            # Search for the game on SteamGridDB and fetch images
-            headers = {
-                'Authorization': f'Bearer {steamgriddb_api_key}'
-            }
-            search_url = f'https://www.steamgriddb.com/api/v2/search/autocomplete/{game_name_capitalized}'
-            response = requests.get(search_url, headers=headers)
-            logger.info(
-                f"Searching SteamGridDB for {game_name_capitalized}, URL: {search_url}, "
-                f"Status Code: {response.status_code}"
-            )
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('success'):
-                    game_id = data['data'][0]['id']  # Assume first result is best match
-                    save_images(appid, game_id)
+            # Search for the game on SteamGridDB and fetch images (with error handling)
+            game_id = search_steamgriddb_game(game_name_capitalized)
+            if game_id:
+                save_images(appid, game_id)
+            else:
+                logger.warning(f"No SteamGridDB results for '{game_name_capitalized}'. Adding without images.")
+                # Optionally prompt to exclude
+                if selective_mode:
+                    add_anyway = input(f"  No images found for '{game_name_capitalized}'. Add anyway? (y/n/e=exclude): ").strip().lower()
+                    if add_anyway == 'e':
+                        save_exclusion(game_name)
+                        continue
+                    elif add_anyway not in ('y', 'yes'):
+                        continue
 
             # Add shortcut entry
             new_entry = {
@@ -373,6 +632,8 @@ def update_shortcuts(current_games):
                 "tags": {}
             }
             shortcuts['shortcuts'][str(len(shortcuts['shortcuts']))] = new_entry
+            existing_games[game_name.lower()] = new_entry
+            existing_exes.add(exe_path)
             logger.info(f"Added shortcut for game: {game_name_capitalized}")
 
         # Save the updated shortcuts file
