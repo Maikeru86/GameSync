@@ -1,0 +1,3 @@
+marvel vs capcom fc - ac=C:/Games\marvel vs capcom fc - ac\MarvelVsCapcomFightingCollection.exe
+europa universalis v=C:/Games\europa universalis v\binaries\eu5.exe
+ikemen_go=C:/Games\ikemen_go\Ikemen_GO.exe
